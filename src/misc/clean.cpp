@@ -139,6 +139,9 @@ int MdmReplaceImmedWithReg(Tuple *t, Tuple *imm, tagSYM *reg);
 Tuple *MdmRemoveOrModifyDef(Tuple *t, tagSYM *sym);
 int MdmShortenLoadImmedWithReg(Tuple *t, Tuple *known, tagSYM *reg);
 
+extern "C" void _ReadWriteBarrier();
+#pragma intrinsic(_ReadWriteBarrier)
+
 // Checked reads. A read through a pointer means that the pointer is not null; said as a hint behind the load, it keeps the
 // loaded value apart from the test that uses it.
 static __forceinline unsigned char KindOf(Tuple *t)
@@ -146,6 +149,14 @@ static __forceinline unsigned char KindOf(Tuple *t)
     unsigned char kind = t->kind;
     __assume(t != 0);
     return kind;
+}
+
+// The barrier only makes c2 load the kind into a register before the test instead of comparing it in memory.
+static __forceinline bool IsReg(Tuple *t)
+{
+    unsigned char kind = t->kind;
+    _ReadWriteBarrier();
+    return kind == 1;
 }
 
 static __forceinline __int64 ValueOf(Tuple *t)
@@ -774,9 +785,9 @@ static __forceinline bool IsInGroups(tagSYM *groups, Tuple *leaf)
             if (def == leaf)
                 break;
         if (def)
-            break;
+            return true;
     }
-    return def != 0;
+    return false;
 }
 
 // Whether t puts a constant into a register: `immed` is the constant, `reg` the register.
@@ -803,7 +814,7 @@ static __forceinline bool LoadsImmed(Tuple *t, tagSYM *groups, int inRegion, Tup
         groups = AddToGroups(groups, (reg), (source)); \
     } while (0)
 
-// @ 0x1013fa90 open 84% built for speed with the profile in the original; loop ends as in the original; with counts and some choices given only the place of one reload and the block order differ
+// @ 0x1013fa90 open 85% built for speed with the profile in the original; loop ends as in the original; with counts (some of them chosen, not measured) and other choices given, left are the place of one reload, a few repeated or jump-only tails and one swapped pair
 void MscClean(tagFUNC *func)
 {
     tagSYM *groups = 0;
@@ -853,11 +864,11 @@ void MscClean(tagFUNC *func)
             }
         }
 
-        // (The destination's kind is tested twice: with one test the compiler compares it in memory, the original in al.)
-        if (IsTupCopy<0>(t, t->opcode) && KindOf(t->dst) == 1 && KindOf(t->src) == 1 && KindOf(t->dst) == 1) {
-            srcReg = t->src->reg;
+        Tuple *copyDst, *copySrc;
+        if (IsTupCopy<0>(t, t->opcode) && IsReg(copyDst = t->dst) && IsReg(copySrc = t->src)) {
+            srcReg = copySrc->reg;
             srcGroup = MscFindGroup(srcReg, groups);
-            dstReg = t->dst->reg;
+            dstReg = copyDst->reg;
             if (srcGroup == MscFindGroup(dstReg, groups) && srcGroup) {
                 Tuple::Remove(t, 0);
                 continue;
