@@ -1,7 +1,2 @@
 # whole bodies, not byte-exact: va  state  note   (tools/manifests.py)
-1013fa90  open  85% built for speed with the profile in the original; loop ends as in the original; with counts (some of them chosen, not measured) and other choices given, left are the place of one reload, a few repeated or jump-only tails and one swapped pair
-101b59f5  open  other: a compiler-generated SEH epilogue, not expressible in C++
-102557b8  open  other: a compiler-generated SEH epilogue with a stack-cookie check, not expressible in C++
-10255c69  open  other: the CRT's hand-written __ftol2_pentium4 routine, not expressible in C++
-10255c7c  open  other: the CRT's hand-written __ftol2_sse_excpt routine, not expressible in C++
-10255c96  open  other: the CRT's hand-written __ftol2 routine, not expressible in C++
+1013fa90  open  85% built for speed with the profile in the original; loop ends as in the original; with counts (some of them chosen, not measured), a block order and other choices given, only the place of one reload differs (1013fd06)

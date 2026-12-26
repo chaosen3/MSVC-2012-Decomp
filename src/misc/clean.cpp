@@ -457,16 +457,19 @@ template <int Site> static __forceinline int IsTupCopy(Tuple *t, unsigned long o
 
 // Whether `group` can stand for the memory operand `src`: is `def` the same operand, and does the instruction take the
 // register? (Each kind asks for itself: the original has the arguments of that call twice.)
-static __forceinline bool CanReplaceMem(Tuple *t, Tuple *src, Tuple *def, tagSYM *group)
+static __forceinline int CanReplaceMem(Tuple *t, Tuple *src, Tuple *def, tagSYM *group)
 {
-    if (src->get_kind() == 2)
-        return KindOf(def) == 2 && SameSym(src->sym, def) &&
-               MscCanReplaceMemWithReg(t, src, group, 1);
-    return KindOf(def) == 6 && SameField38(src, def) &&
-           ((def->operandFlags ^ src->operandFlags) & 0xf) == 0 &&
-           SymCmpSym(src->indirectSym, def->indirectSym) == 0 &&
-           Tuple::CmpLeafs(src->src, def->src) == 0 && Tuple::CmpLeafs(src->dst, def->dst) == 0 &&
-           MscCanReplaceMemWithReg(t, src, group, 1);
+    if (src->get_kind() == 2) {
+        if (KindOf(def) != 2 || !SameSym(src->sym, def))
+            return 0;
+        return MscCanReplaceMemWithReg(t, src, group, 1);
+    }
+    if (KindOf(def) != 6 || !SameField38(src, def) ||
+        ((def->operandFlags ^ src->operandFlags) & 0xf) != 0 ||
+        SymCmpSym(src->indirectSym, def->indirectSym) != 0 ||
+        Tuple::CmpLeafs(src->src, def->src) != 0 || Tuple::CmpLeafs(src->dst, def->dst) != 0)
+        return 0;
+    return MscCanReplaceMemWithReg(t, src, group, 1);
 }
 
 // A stand-in: the caller has to see that the callee only reads, and that it uses ecx.
@@ -537,7 +540,7 @@ static __forceinline bool ReplaceSource(Tuple *t, tagSYM *groups, tagSYM *&reg, 
                 MdmCanReplaceOperandWithReg(t, src, g)) {
                 Tuple::ReplaceSrc(t, src, Tuple::MakeReg(0x4fb, src->type, g, g));
                 if (t->opcode == 0x13b && t->type.Size() == 8 && reg->size == 0x40 && g->size == 0x80 &&
-                    g->number <= 0xbf && g->number >= 0x90) {
+                    g->number >= 0x90 && g->number <= 0xbf) {
                     t->src->type.bits = (t->src->type.bits & 0xfffff010) | 0x10;
                     t->opcode = MapOpcode(0x151);
                 }
@@ -814,7 +817,7 @@ static __forceinline bool LoadsImmed(Tuple *t, tagSYM *groups, int inRegion, Tup
         groups = AddToGroups(groups, (reg), (source)); \
     } while (0)
 
-// @ 0x1013fa90 open 85% built for speed with the profile in the original; loop ends as in the original; with counts (some of them chosen, not measured) and other choices given, left are the place of one reload, a few repeated or jump-only tails and one swapped pair
+// @ 0x1013fa90 open 85% built for speed with the profile in the original; loop ends as in the original; with counts (some of them chosen, not measured), a block order and other choices given, only the place of one reload differs (1013fd06)
 void MscClean(tagFUNC *func)
 {
     tagSYM *groups = 0;
