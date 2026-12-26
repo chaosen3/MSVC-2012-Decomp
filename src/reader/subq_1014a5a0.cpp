@@ -24,6 +24,7 @@ public:
     __forceinline unsigned Size() const { return bits & 0xfff; }
     __forceinline unsigned short ShortSize() const { return (unsigned short)bits & 0xfff; }
     __forceinline bool IsBlock() const { return BaseType() == TY_STRUCT || BaseType() == TY_VECTOR; }
+    __forceinline bool IsNonVectorBlock() const { TupleType t(*this); return t.IsBlock() && t.BaseType() != TY_VECTOR; }
     __forceinline bool operator==(const TupleType &other) const { return bits == other.bits; }
 };
 
@@ -88,11 +89,16 @@ struct tagSYMBOL {
     char field_37[4];
     unsigned bits;                                      // 0x3b
     char field_3f[0xd];
-    unsigned char : 4;                                  // 0x4c
-    unsigned char attr4 : 1;
-    unsigned char attr5 : 1;
-    unsigned char : 2;
-    char field_4d[7];
+    union {
+        unsigned flags_4c;                              // 0x4c
+        struct {
+            unsigned : 4;
+            unsigned attr4 : 1;
+            unsigned attr5 : 1;
+            unsigned : 26;
+        };
+    };
+    char field_50[4];
     SymMetadata *metadata;                              // 0x54
     tagCALLGRAPHNODE *node;                             // 0x58
     unsigned flags_5c;                                  // 0x5c
@@ -107,7 +113,10 @@ struct tagFUNC {
     char field_4[0x14];
     tagSYMTAB *symtab;                                  // 0x18
     char field_1c[0xe4 - 0x1c];
-    unsigned flags_e4;                                  // 0xe4
+    union {
+        unsigned flags_e4;                              // 0xe4
+        unsigned char flags_e4_b;
+    };
 };
 struct tagNODE {
     int op;                                             // 0x00
@@ -352,8 +361,7 @@ Tuple *fix_function_popstate_early_ivmbarg(Tuple *, Tuple *, int, int, tagFUNC *
 tagSYMBOL *newnametab(tagSYMTAB *, unsigned, long, unsigned short, tagMEMPOOL, int, unsigned long, unsigned char);
 
 // noalias: these callees get the address of a local of RdrFunction. The original keeps the value of `stack` in a second
-// slot over other calls, so its link knew that they do not keep the address. Their bodies, all in src/reader/, only read
-// and write through it or hand it to each other.
+// slot over other calls, so it knew that they do not keep the address.
 __declspec(noalias) Tuple *RdrAddCvts(Tuple **, TupleType, Tuple **);
 void RdrAppendPostList(tagTUPSTACK *);
 __declspec(noalias) void RdrBinaryOp(tagTUPSTACK **, unsigned long, int);
@@ -361,7 +369,7 @@ __declspec(noalias) void RdrBinaryOps(tagTUPSTACK **, p1opcodes_e);
 __declspec(noalias) void RdrEmitPostList(tagTUPSTACK **, tagNODE *);
 Tuple *RdrExtract(tagTUPSTACK *, TupleType, unsigned long, unsigned short, unsigned char);
 void RdrFixLdObjArgs(tagTUPSTACK *);
-__declspec(noalias) Tuple *RdrGetTuples(tagILMAP *, tagFUNC *, tagTUPSTACK **, Tuple *, int, int);
+Tuple *RdrGetTuples(tagILMAP *, tagFUNC *, tagTUPSTACK **, Tuple *, int, int);
 TupleType RdrGetUnextractType(Tuple *);
 __declspec(noalias) void RdrHoistMbAssign(tagTUPSTACK **);
 void RdrHoistTupStack(tagTUPSTACK *);
@@ -398,22 +406,52 @@ static __forceinline unsigned short IntrinsicOf(Tuple *t)
     __assume(t != 0);
     return ((CallTuple *)t)->intrinsic;
 }
+static __forceinline unsigned short UntypedOf(Tuple *t)
+{
+    __assume(t != 0);
+    return t->untyped;
+}
+static __forceinline int IsFunctionSym(tagSYMBOL *s)
+{
+    int kind = s->kind;
+    __assume(kind < 0x40);
+    return kind == 4;
+}
+static __forceinline unsigned HasFunctionBit15(tagSYMBOL *s)
+{
+    int kind = s->kind;
+    __assume(kind < 0x40);
+    return kind == 4 && s->Bit(15);
+}
 static __forceinline unsigned char KindOf(Tuple *t)
 {
     unsigned char kind = t->kind;
     __assume(t != 0);
     return kind;
 }
+static __forceinline unsigned char ConventionOf(CallTuple *c)
+{
+    unsigned char conv = c->convention;
+    __assume(c != 0);
+    return conv;
+}
+static __forceinline signed char MetadataKindOf(SymMetadata *m)
+{
+    signed char k = m->kind;
+    __assume(m != 0);
+    return k;
+}
 static __forceinline unsigned long OpcodeOf(Tuple *t)
 {
+    unsigned long op = t->opcode;
     __assume(t != 0);
-    return t->opcode;
+    return op;
 }
 // Is it a size that a register can hold: 1, 2, 4 or 8 bytes?
 template<class T> static __forceinline bool IsRegisterSize(T size) { return size != 0 && size <= 8 && !(size & (size - 1)); }
 
 // Tuple::InsertListAfter (0x100bd910): `tail` is the last tuple of the list, if the caller knows it.
-static __forceinline void LinkListAfter(Tuple *where, Tuple *list, Tuple *tail)
+template<int SITE> static __forceinline void LinkListAfter(Tuple *where, Tuple *list, Tuple *tail)
 {
     Tuple *after = where->next;
     where->next = list;
@@ -430,7 +468,7 @@ static __forceinline void LinkListAfter(Tuple *where, Tuple *list, Tuple *tail)
 }
 __declspec(noinline) void Tuple::InsertListAfter(Tuple *where, Tuple *list, Tuple *tail)
 {
-    LinkListAfter(where, list, tail);
+    LinkListAfter<0>(where, list, tail);
 }
 // Invented: a second caller, so that the link does not fold the constant 0 into InsertListAfter.
 void SpliceWithTail(Tuple *where, Tuple *list, Tuple *tail) { Tuple::InsertListAfter(where, list, tail); }
@@ -438,7 +476,7 @@ void SpliceWithTail(Tuple *where, Tuple *list, Tuple *tail) { Tuple::InsertListA
 // Puts a list behind the code of a stack entry, in line and with the call.
 static __forceinline void AppendList(tagTUPSTACK *entry, Tuple *list)
 {
-    LinkListAfter(entry->tail, list, 0);
+    LinkListAfter<0>(entry->tail, list, 0);
     entry->tail = list;
 }
 static __forceinline void AppendListCall(tagTUPSTACK *entry, Tuple *list)
@@ -481,7 +519,7 @@ static __forceinline Tuple *MakeTmpUnary(unsigned long opcode, TupleType type, T
     return t;
 }
 // Adds the base and index registers of every memory reference in an operand list to the instruction's sources.
-static __forceinline void AppendMemRefRegs(Tuple *t, Tuple *list)
+template<int SITE> static __forceinline void AppendMemRefRegs(Tuple *t, Tuple *list)
 {
     for (; list; list = list->next)
         if (IsKind(list, 0x60) && !(list->operandFlags & 0x8000))
@@ -501,29 +539,52 @@ static __forceinline tagSYMBOL *GetCallFeSym(Tuple *callee)
 {
     if (callee->kind == KIND_SYMBOL)
         return callee->symbol;
-    return IndirectSymbol(callee);
+    if (IsKind(callee, 0x1e)) {
+        tagSYMBOL *symbol = callee->sym->symbols->symbol;
+        if (symbol && symbol->Bit(10))
+            return symbol;
+    }
+    return 0;
 }
 // Two bits of the called function's symbol go into the call.
 static __forceinline void CopyAttributes(CallTuple *call, tagSYMBOL *symbol)
 {
-    unsigned attr5 = symbol->attr5;
-    __assume(attr5 <= 1);
-    call->attr5 = attr5;
-    unsigned attr4 = symbol->attr4;
+    int a5;
+    if (symbol->attr5)
+        a5 = 1;
+    else
+        a5 = 0;
+    call->attr5 = a5;
+    unsigned raw = symbol->flags_4c;
+    unsigned attr4 = ((unsigned)(unsigned char)raw >> 4) & 1;
     __assume(attr4 <= 1);
     call->attr4 = attr4;
+}
+static __forceinline void CopyAttributesDevirt(CallTuple *call, tagSYMBOL *symbol)
+{
+    unsigned raw = symbol->flags_4c;
+    unsigned attr5 = ((unsigned)(unsigned char)raw >> 5) & 1;
+    __assume(attr5 <= 1);
+    call->attr5 = attr5;
+    int a4;
+    if (symbol->attr4)
+        a4 = 1;
+    else
+        a4 = 0;
+    call->attr4 = a4;
 }
 // Tuple::MakeCall (0x10047c20). The copy with a result has the opcode's mapping and the walk over the operands in line.
 template<bool HasResult> unsigned long CallOpcode(unsigned long opcode);
 template<> __forceinline unsigned long CallOpcode<true>(unsigned long opcode) { return opcode; }
 template<> __forceinline unsigned long CallOpcode<false>(unsigned long opcode) { return MapOpcode(opcode); }
-template<bool HasResult> void AppendOperandRegs(Tuple *call);
-template<> __forceinline void AppendOperandRegs<true>(Tuple *call)
+template<bool HasResult> void AppendOperandRegs(Tuple *call, Tuple *src);
+template<> __forceinline void AppendOperandRegs<true>(Tuple *call, Tuple *src)
 {
-    AppendMemRefRegs(call, call->src);
-    AppendMemRefRegs(call, call->dst);
+    __assume(src != 0);
+    AppendMemRefRegs<0>(call, src);
+    AppendMemRefRegs<1>(call, call->dst);
 }
-template<> __forceinline void AppendOperandRegs<false>(Tuple *call) { Tuple::AppendSrcInstrMemRefRegs(call); }
+template<> __forceinline void AppendOperandRegs<false>(Tuple *call, Tuple *) { Tuple::AppendSrcInstrMemRefRegs(call); }
 template<bool HasResult> static __forceinline CallTuple *MakeCall(unsigned long opcode, TupleType type, Tuple *dst, Tuple *callee,
                                                                   unsigned char convention, Tuple::Insert insert, Tuple *where)
 {
@@ -534,14 +595,16 @@ template<bool HasResult> static __forceinline CallTuple *MakeCall(unsigned long 
     call->convention = convention;
     if (dst)
         call->dst = Tuple::UseLeaf(dst);
-    call->src = Tuple::UseLeaf(callee);
-    tagSYMBOL *symbol = GetCallFeSym(call->src);
+    Tuple *src = Tuple::UseLeaf(callee);
+    call->src = src;
+    tagSYMBOL *symbol = GetCallFeSym(src);
     if (symbol && symbol->kind == 4)
         CopyAttributes(call, symbol);
-    AppendOperandRegs<HasResult>(call);
+    AppendOperandRegs<HasResult>(call, src);
     if (insert)
         insert(where, call);
-    call->line = State()->line;
+    unsigned line = State()->line;
+    call->line = (unsigned short)line;
     return call;
 }
 // Tuple::MakeTmpCall (0x101ac330).
@@ -585,43 +648,45 @@ static __forceinline Tuple *MakeBlock()
 }
 
 // Tuple::AppendSrc (0x100bebc0) and what it uses.
-static __forceinline bool IsAuxiliary(Tuple *t)
+template<int SITE> static __forceinline bool IsAuxiliary(Tuple *t)
 {
     return (IsKind(t, 0xffe) && (t->operandFlags & 0x80)) || t->kind == KIND_PAS || t->kind == KIND_REGSET;
 }
-static __forceinline Tuple *LastBeforeAuxiliary(Tuple *list)
+template<int SITE> static __forceinline Tuple *LastBeforeAuxiliary(Tuple *list)
 {
     while (list) {
         Tuple *following = list->next;
-        if (!following || IsAuxiliary(following))
+        if (!following || IsAuxiliary<SITE>(following))
             return list;
         list = list->next;
     }
     return 0;
 }
-static __forceinline Tuple *TailBeforeAuxiliaries(Tuple *list)
+template<int SITE> static __forceinline Tuple *TailBeforeAuxiliaries(Tuple *list)
 {
     Tuple *tail;
-    if (!list || IsAuxiliary(list))
+    if (!list || IsAuxiliary<1>(list))
         tail = 0;
     else
-        tail = LastBeforeAuxiliary(list);
+        tail = LastBeforeAuxiliary<SITE>(list);
     return tail;
 }
-static __forceinline void AppendSrc(Tuple *t, Tuple *src)
+template<int SITE> static __forceinline void AppendSrc(Tuple *t, Tuple *src)
 {
-    Tuple *leaf = IsKind(src, 0xffe) ? Tuple::UseLeaf(src) : src;
+    Tuple *leaf = src;
+    if (IsKind(src, 0xffe))
+        leaf = Tuple::UseLeaf(src);
     Tuple *rest = t->src;
     Tuple *after;
     if ((IsKind(leaf, 0xffe) && (leaf->operandFlags & 0x80)) || leaf->kind == KIND_PAS || leaf->kind == KIND_REGSET) {
-        if (t->kind == KIND_CALL && (leaf->kind != KIND_PAS || !(leaf->operandFlags & 0x100)))
+        if (KindOf(t) == KIND_CALL && (leaf->kind != KIND_PAS || !(leaf->operandFlags & 0x100)))
             after = Tuple::GetListTailBeforeVolatilePas(rest);
         else
             after = Tuple::GetListTail(rest);
-    } else if (t->kind == KIND_CALL && KindOf(leaf) == KIND_REG && leaf->reg && leaf->reg->kind == 1) {
+    } else if (KindOf(t) == KIND_CALL && KindOf(leaf) == KIND_REG && leaf->reg && leaf->reg->kind == 1) {
         after = Tuple::GetListTailBeforeVolatilePas(rest);
     } else {
-        after = TailBeforeAuxiliaries(rest);
+        after = TailBeforeAuxiliaries<SITE>(rest);
     }
     if (after) {
         rest = after->next;
@@ -640,7 +705,7 @@ static __forceinline void AppendSrc(Tuple *t, Tuple *src)
 }
 
 // RdrTupStackPop (0x10113740).
-static __forceinline Tuple *PopStack(tagTUPSTACK **stack)
+template<int SITE> static __forceinline Tuple *PopStack(tagTUPSTACK **stack)
 {
     tagTUPSTACK *s = *stack;
     Tuple *list = s->head->next;
@@ -656,7 +721,7 @@ static __forceinline Tuple *PopStack(tagTUPSTACK **stack)
     return list;
 }
 // RdrTopStackMerge (0x10176540).
-static __forceinline void MergeTop(tagTUPSTACK **stack, Tuple **left, Tuple **right, int keepValues)
+template<int SITE> static __forceinline void MergeTop(tagTUPSTACK **stack, Tuple **left, Tuple **right, int keepValues)
 {
     if (!keepValues)
         *right = RdrTopStackDst(*stack, 0, g_103ea4cc);
@@ -666,7 +731,7 @@ static __forceinline void MergeTop(tagTUPSTACK **stack, Tuple **left, Tuple **ri
     (*stack)->prelist = 0;
     tagTUPSTACK *post = (*stack)->postlist;
     (*stack)->postlist = 0;
-    Tuple *code = PopStack(stack);
+    Tuple *code = PopStack<SITE>(stack);
 
     if (!keepValues)
         *left = RdrTopStackDst(*stack, 0, g_103ea4cc);
@@ -691,7 +756,7 @@ static __forceinline void MergeTop(tagTUPSTACK **stack, Tuple **left, Tuple **ri
         }
     }
     if (code) {
-        LinkListAfter((*stack)->tail, code, 0);
+        LinkListAfter<SITE + 1>((*stack)->tail, code, 0);
         (*stack)->tail = tail;
     }
 }
@@ -702,17 +767,12 @@ static __forceinline bool ReadDeterministic(tagSYMBOL *symbol)
     ReaderState *state = &tls_0.reader;
     if (!state || !state->field_6ec || CompilingDynamicInitializer())
         return true;
-    int safe = 0;
     MapEntry *entry = State()->symbols[symbol->hash & 0x3ff];
-    if (entry) {
-        do {
-            if (entry->symbol == symbol)
-                break;
-            entry = entry->next;
-        } while (entry);
-    }
-    if (entry)
-        safe = entry->isBottomUpSafe;
+    while (entry && entry->symbol != symbol)
+        entry = entry->next;
+    if (!entry)
+        return false;
+    int safe = entry->isBottomUpSafe;
     return safe ? true : false;
 }
 template<bool Inlined> bool IsDeterministic(tagSYMBOL *symbol);
@@ -743,8 +803,7 @@ template<bool Inlined> static __forceinline bool IsNoReturn(tagSYMBOL *function)
 // InDPStubProcessing (p2dpc.obj).
 static __forceinline int InDPStubProcessing()
 {
-    tagSYMBOL *function = State()->funcSymbol;
-    if (function && (function->flags_5c & 0x8000000))
+    if (State()->funcSymbol && (State()->funcSymbol->flags_5c & 0x8000000))
         return 1;
     return 0;
 }
@@ -757,23 +816,20 @@ static __forceinline int HasPendingCopy(tagTUPSTACK *stack)
     int found = 0;
     for (tagTUPSTACK *s = stack->next; s; s = s->next)
         for (Tuple *t = s->head; t; t = t->next)
-            if (t->kind == KIND_INTRINSIC && ((CallTuple *)t)->intrinsic == 0xde)
+            if (t->kind == KIND_INTRINSIC && IntrinsicOf(t) == 0xde)
                 found = 1;
     return found;
 }
 // Does the library's function have to be there although the intrinsic may be expanded?
-static __forceinline bool NeedsFunction(int intrinsic, tagMOD *module)
+static __forceinline bool NeedsFunction(int intrinsic)
 {
-    __int64 flags;
-    if (DeferredDiagnosticPragma.value) {
-        flags = Intrin_attrs[intrinsic].flags;
-        return !(flags & 0x10000000);
-    }
-    flags = Intrin_attrs[intrinsic].flags;
+    if (DeferredDiagnosticPragma.value)
+        return !(Intrin_attrs[intrinsic].flags & 0x10000000);
+    __int64 flags = Intrin_attrs[intrinsic].flags;
     if ((flags & 0x1c000000) || (flags & 0x4000000)) {
         switch (intrinsic) {
         case 0xdc: case 0xdd: case 0x221:
-            return !(module->flags_398 & 1);
+            return !(State()->module->flags_398 & 1);
         case 0x222:
             return true;
         default:
@@ -784,46 +840,51 @@ static __forceinline bool NeedsFunction(int intrinsic, tagMOD *module)
     return true;
 }
 // Can the code of a post list wait until after the call?
-static __forceinline bool MustRunBeforeCall(tagTUPSTACK *post)
+static __forceinline tagTUPSTACK *FirstMustRunPost(tagTUPSTACK *post)
 {
-    for (Tuple *t = post->head->next; t; t = t->next) {
-        if (Tuple::QuerySideEffectHelper(t, 1))
-            return true;
-        int pass = 0;
-        for (Tuple *leaf = t->src; leaf || (pass++ == 0 && (leaf = t->dst)); leaf = leaf->next) {
-            switch (leaf->kind) {
-            case 1: case 2: case 3: case 4: {
-                tagSYM *sym = leaf->sym;
-                unsigned char kind = sym->kind;
-                if (kind != 3 && kind != 4 && kind != 5 && kind != 6)
-                    return true;
-                if (sym->symbol && (sym->symbol->flags & 0x2000))
-                    return true;
+    for (; post; post = post->next) {
+        Tuple *t;
+        for (t = post->head->next; t; t = t->next) {
+            if (Tuple::QuerySideEffectHelper(t, 1))
                 break;
-            }
-            case KIND_INDIR:
-                return true;
+            int pass = 0;
+            for (Tuple *leaf = t->src; leaf || (pass++ == 0 && (leaf = t->dst)); leaf = leaf->next) {
+                unsigned char leafKind = leaf->kind;
+                if (leafKind == 2 || (leafKind != 0 && leafKind <= 4)) {
+                    tagSYM *sym = leaf->sym;
+                    unsigned char kind = sym->kind;
+                    if (kind != 3 && kind != 4 && kind != 5 && kind != 6)
+                        return post;
+                    if (sym->symbol && (sym->symbol->flags & 0x2000))
+                        return post;
+                } else if (leafKind == KIND_INDIR) {
+                    return post;
+                }
             }
         }
+        if (t)
+            return post;
     }
-    return false;
+    return 0;
 }
 // Is one of the arguments a block that intrinsic 0xdf copied?
 static __forceinline int HasCopiedArgument(Tuple *call)
 {
     for (Tuple *arg = call->src; arg; arg = arg->next) {
-        if (HasDefinition(arg) &&
-            (OpcodeOf(DefinitionOf(arg->sym)) == OP_ARGUMENT || OpcodeOf(DefinitionOf(arg->sym)) == OP_BLOCK_ARGUMENT)) {
+        if (HasDefinition(arg)) {
+            unsigned long defOp = OpcodeOf(DefinitionOf(arg->sym));
+            if (defOp == OP_ARGUMENT || defOp == OP_BLOCK_ARGUMENT) {
             Tuple *from = DefinitionOf(arg->sym)->src;
-            if (HasDefinition(from) && KindOf(DefinitionOf(from->sym)) == KIND_INTRINSIC &&
-                IntrinsicOf(DefinitionOf(from->sym)) == 0xdf)
-                return 1;
+                if (HasDefinition(from) && KindOf(DefinitionOf(from->sym)) == KIND_INTRINSIC &&
+                    IntrinsicOf(DefinitionOf(from->sym)) == 0xdf)
+                    return 1;
+            }
         }
     }
     return 0;
 }
 
-// @ 0x1014a5a0 open 80% other: whole body: the same calls, stores and memory as the original on random inputs in an interpreter; left are the profile (block order, cold pieces, copied tails), registers, slots and the callees whose dead arguments are still passed.
+// @ 0x1014a5a0 open 81% other: WIP checkpoint (batch 19); forced layout/profile/slot work in progress (Lf=184, Sf=511, pure_slot_diff=22, emu.sh 400/400 0 diffs)
 void RdrFunction(tagILMAP *ilmap, tagTUPSTACK **pstack, tagNODE *node, int nest, tagFUNC *func, int funcKind,
                  tagSYMBOL *funcSym, int thisOffset, tagRICHTYPE *devirtType, long devirtOffset, tagSYMBOL *devirtSym)
 {
@@ -832,11 +893,9 @@ void RdrFunction(tagILMAP *ilmap, tagTUPSTACK **pstack, tagNODE *node, int nest,
     int calleeChecked = 0;
     Tuple *object = 0;                                  // the address of the object, for a member function
     int isVoid = 0;
-    int managedPointer;
+    int managedPointer = 0;
     if (node->flags & 0x1000)
         managedPointer = 1;
-    else
-        managedPointer = 0;
 
     // The end of an exception state that waits alone in the list before the call is put behind the arguments below.
     Tuple *popState;
@@ -884,7 +943,8 @@ void RdrFunction(tagILMAP *ilmap, tagTUPSTACK **pstack, tagNODE *node, int nest,
         AppendListCall(stack, top);
         RdrUnextract(stack, &align, &symbolAlign);
         top = RdrTopStackDst(stack, 0, g_103ea4cc);
-        TupleType tableType = RdrGetUnextractType(top);
+        TupleType tableType;
+        tableType.bits = RdrGetUnextractType(top).bits;
         AppendListCall(stack, top);
         unsigned char tableAlign;
         RdrUnextract(stack, &tableAlign, &symbolAlign);
@@ -921,7 +981,7 @@ void RdrFunction(tagILMAP *ilmap, tagTUPSTACK **pstack, tagNODE *node, int nest,
         size = node->size;
         State()->blockSize = size;
     } else {
-        size = node->type.Size();
+        size = node->type.ShortSize();
     }
 
     CallTuple *call;
@@ -933,17 +993,18 @@ void RdrFunction(tagILMAP *ilmap, tagTUPSTACK **pstack, tagNODE *node, int nest,
         if (callee->kind == KIND_SYMBOL) {
             symbol = callee->symbol;
             if ((state->module->flags_396 & 1) || state->field_dd30) {
-                if (!(state->func->flags_e4 & 4) && symbol->name && strcmp(symbol->name, "_CRT_INIT") == 0)
+                if (!(state->func->flags_e4_b & 4) && symbol->name && strcmp(symbol->name, "_CRT_INIT") == 0)
                     state->func->flags_e4 |= 4;
             }
             if ((symbol->flags & 0x400) && !DeferredDiagnosticPragma.value)
                 state->flags_12418 |= 0x4000;
             if (symbol->flags & 0x200000) {
-                if (node->convention & 3) {
+                unsigned char conv = node->convention;
+                if (conv & 3) {
                     calleeChecked = 0;
-                    node->convention &= ~3;
+                    node->convention = conv & ~3;
                 } else {
-                    switch (symbol->metadata->kind) {
+                    switch (MetadataKindOf(symbol->metadata)) {
                     case 0:
                     case 2: {
                         // The callee's address goes through intrinsic 0xbb0.
@@ -994,7 +1055,7 @@ void RdrFunction(tagILMAP *ilmap, tagTUPSTACK **pstack, tagNODE *node, int nest,
 
         if (!(func->flags_e4 & 0x100)) {
             tagSYMBOL *target;
-            if (!(call->src->kind == KIND_SYMBOL && (target = Tuple::GetCallFeSym(call)) && target->kind == 4 && target->Bit(15) &&
+            if (!(KindOf(call->src) == KIND_SYMBOL && (target = Tuple::GetCallFeSym(call)) && IsFunctionSym(target) && HasFunctionBit15(target) &&
                   !target->Bit(10) && target->Bit(21)))
                 func->flags_e4 |= 0x100;
         }
@@ -1026,7 +1087,8 @@ void RdrFunction(tagILMAP *ilmap, tagTUPSTACK **pstack, tagNODE *node, int nest,
             dst = 0;
             isVoid = 1;
         } else {
-            TupleType resultType = MscGetIntrinReturnType(intrinsic);
+            TupleType resultType;
+            resultType.bits = MscGetIntrinReturnType(intrinsic).bits;
             if (!resultType.bits)
                 resultType = type;
             call = (CallTuple *)MakeTmpIntrinsic(resultType, intrinsic, Tuple::InsertListAfter, stack->tail);
@@ -1045,7 +1107,7 @@ void RdrFunction(tagILMAP *ilmap, tagTUPSTACK **pstack, tagNODE *node, int nest,
     }
 
     if (object)
-        AppendSrc(stack->tail, object);
+        AppendSrc<0>(stack->tail, object);
 
     // The arguments.
     Tuple *block = MakeBlock();
@@ -1053,7 +1115,7 @@ void RdrFunction(tagILMAP *ilmap, tagTUPSTACK **pstack, tagNODE *node, int nest,
     RdrGetTuples(ilmap, func, &args, block, nest, 0);
     ReaderState *state = State();
     if (DebugCallSiteInfo.value && !state->managed && (state->module->flags_394 & 0x1000) && node->op == P1_CALL_BD) {
-        if (call->src->kind == KIND_SYMBOL) {
+        if (KindOf(call->src) == KIND_SYMBOL) {
             call->field_43_0 = 0;
             call->siteType = 0;
         } else {
@@ -1064,7 +1126,7 @@ void RdrFunction(tagILMAP *ilmap, tagTUPSTACK **pstack, tagNODE *node, int nest,
     if (call->opcode == OP_INTRINSIC && (Intrin_attrs[call->intrinsic].flags_10 & 0x20))
         args = RdrRevArgs(args);
     if (call->opcode == OP_CALL && devirtSym)
-        CopyAttributes(call, devirtSym);
+        CopyAttributesDevirt(call, devirtSym);
     Tuple::Free(block);
 
     if (args) {
@@ -1077,7 +1139,9 @@ void RdrFunction(tagILMAP *ilmap, tagTUPSTACK **pstack, tagNODE *node, int nest,
             Tuple *function = DefinitionOf(DefinitionOf(last->sym)->src->sym)->src;
             if (HasDefinition(function))
                 function = function->sym->definition->src;
-            helper = function->kind == KIND_VAR ? function->sym->symbol : function->symbol;
+            helper = function->symbol;
+            if (function->kind == KIND_VAR)
+                helper = function->sym->symbol;
             RdrTupStackPop(&args);
         }
         if (call->kind == KIND_CALL) {
@@ -1085,41 +1149,40 @@ void RdrFunction(tagILMAP *ilmap, tagTUPSTACK **pstack, tagNODE *node, int nest,
         } else {
             call->helper = helper;
             if (!(state->module->flags_398 & 1) && helper && state->funcSymbol->Bit(20) && call->kind == KIND_INTRINSIC &&
-                NeedsFunction(intrinsic, state->module))
+                NeedsFunction(intrinsic))
                 helper->flags_36 |= 2;
             if (call->kind == KIND_INTRINSIC && intrinsic == 0x21b && state->managed)
                 RdrFixLdObjArgs(args);
         }
     }
     if (args) {
-        AppendSrc(call, args->tail->dst);
-        if (call->kind == KIND_CALL && !call->convention && args->tail->untyped)
+        AppendSrc<1>(call, args->tail->dst);
+        if (call->kind == KIND_CALL && !ConventionOf(call) && UntypedOf(args->tail))
             call->convention = 0x1c;
         while (args->next) {
             Tuple *value, *top;
-            MergeTop(&args, &value, &top, 0);
-            if (call->get_kind() == KIND_CALL && !call->convention && value->sym->definition->untyped)
+            MergeTop<0>(&args, &value, &top, 0);
+            if (call->get_kind() == KIND_CALL && !ConventionOf(call) && UntypedOf(value->sym->definition))
                 call->convention = 0x1c;
-            AppendSrc(call, value);
+            AppendSrc<1>(call, value);
         }
         tagTUPSTACK *post = args->postlist;
         if (post) {
             if (call->kind == KIND_CALL && !state->managed && !(func->flags_e4 & 0x4800000))
-                while (post && !MustRunBeforeCall(post))
-                    post = post->next;
+                post = FirstMustRunPost(post);
             if (post)
                 RdrAppendPostList(args);
         }
         // The arguments' code goes before the call's.
         args->next = stack->next;
         stack->next = args;
-        MergeTop(&stack, 0, 0, 1);
+        MergeTop<1>(&stack, 0, 0, 1);
     }
     if (node->type.IsBlock())
         state->blockSize = size;
 
     // A result that is computed out of line goes into a variable.
-    if (call->kind == KIND_INTRINSIC && call->dst && MscHoistIntrinTuple(call) && intrinsic != 0xde && intrinsic != 0xdf) {
+    if (KindOf(call) == KIND_INTRINSIC && call->dst && MscHoistIntrinTuple(call) && intrinsic != 0xde && intrinsic != 0xdf) {
         dst = Tuple::MakeTmpVar(call->dst->type);
         dst->sym->flags_b |= 6;
         if (managedPointer)
@@ -1127,14 +1190,14 @@ void RdrFunction(tagILMAP *ilmap, tagTUPSTACK **pstack, tagNODE *node, int nest,
         Tuple::ReplaceDst(call, call->dst, dst);
     }
     int hoist;
-    if ((call->kind == KIND_CALL && state->managed && node->type.IsBlock() && node->type.BaseType() != TY_VECTOR) ||
+    if ((call->kind == KIND_CALL && state->managed && node->type.IsNonVectorBlock()) ||
         (call->kind == KIND_INTRINSIC && MscHoistIntrinTuple(call)))
         hoist = 1;
     else
         hoist = 0;
 
     if (call->opcode == OP_INTRINSIC) {
-        if (call->intrinsic == 0xdf) {
+        if (IntrinsicOf(call) == 0xdf) {
             RdrProcessMbArg(stack, func);
         } else {
             call = (CallTuple *)MscProcessIntrinsic(func, call);
@@ -1177,23 +1240,26 @@ void RdrFunction(tagILMAP *ilmap, tagTUPSTACK **pstack, tagNODE *node, int nest,
         default:
             __assume(0);
         }
-        switch (node->type.BaseType()) {
-        case TY_FLOAT:
-            if (convention != 8)
+        int needStrParam = 0;
+        int baseType = (int)node->type.BaseType();
+        if (baseType >= TY_FLOAT) {
+            switch (baseType) {
+            case TY_FLOAT:
+                if (convention == 8)
+                    needStrParam = 1;
                 break;
+            case TY_STRUCT:
+                if (!IsRegisterSize((unsigned)size) && !state->managed)
+                    needStrParam = 1;
+                break;
+            case TY_VECTOR:
+                calleePops = 2; break;                  // keeps case 7 past SwTidyCases so SwMdLowerSubSwitch emits the dead dec eax; jmp
+            }
+        }
+        if (needStrParam) {
             dst = RdrStrParam(func, call, size, node);
             if (!call->exit)
                 stack->tail = dst;
-            break;
-        case TY_STRUCT:
-            if (IsRegisterSize((unsigned)size) || state->managed)
-                break;
-            dst = RdrStrParam(func, call, size, node);
-            if (!call->exit)
-                stack->tail = dst;
-            break;
-        case TY_VECTOR:
-            break;
         }
         call->hasCopiedArgument = HasCopiedArgument(call);
     }
@@ -1217,21 +1283,22 @@ void RdrFunction(tagILMAP *ilmap, tagTUPSTACK **pstack, tagNODE *node, int nest,
     }
 
     // What stands on the stack for the call.
-    if (hoist)
+    if (hoist) {
         RdrHoistTupStack(stack);
-    if (isVoid) {
-        AppendList(stack, MakeIntConst(g_103ea4bc, 0));
-    } else if (hoist) {
-        if (!dst) {
-            dst = Tuple::MakeTmpVar(g_103ea4bc);
-            if (managedPointer)
-                Tuple::MarkAsManagedPtrType(dst);
+        if (!isVoid) {
+            if (!dst) {
+                dst = Tuple::MakeTmpVar(g_103ea4bc);
+                if (managedPointer)
+                    Tuple::MarkAsManagedPtrType(dst);
+            }
+            tagSYM *sym = dst->kind == KIND_INDIR ? dst->src->sym : dst->sym;
+            sym->flags_b |= 6;
+            Tuple *copy = Tuple::Copy(dst, MP_HEAP); Tuple::InsertListAfter(stack->head, copy, 0); // local keeps push 0 after Copy
+            stack->tail = stack->head->next;
         }
-        tagSYM *sym = dst->kind == KIND_INDIR ? dst->src->sym : dst->sym;
-        sym->flags_b |= 6;
-        Tuple::InsertListAfter(stack->head, Tuple::Copy(dst, MP_HEAP), 0);
-        stack->tail = stack->head->next;
     }
+    if (isVoid)
+        AppendList(stack, MakeIntConst(g_103ea4bc, 0));
     if (managedPointer) {
         if (call->kind == KIND_CALL)
             Tuple::MarkAsManagedPtrType(call);
